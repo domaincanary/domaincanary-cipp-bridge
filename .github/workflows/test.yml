@@ -1,0 +1,10 @@
+name: Bridge tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  loopback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -B test/loopback.py

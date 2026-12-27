@@ -1,0 +1,84 @@
+{
+  "name": "Sync verified client domains",
+  "format": "Rewst workflow builder recipe",
+  "version": 1,
+  "trigger": "Scheduled, once per client organization. Map its CIPP tenant ID and display name before running.",
+  "inputs": {
+    "tenant": "CIPP tenant display name",
+    "tenant_id": "Microsoft 365 tenant GUID from the same ListTenants row (customerId).",
+    "verified_domains": "ListDomains ids with isVerified=true. If that field is absent, intersect with verified Graph domains for the same tenant.",
+    "domaincanary": "Store the DomainCanary bearer credential on a dedicated HTTP integration. Mask the Authorization header in task results."
+  },
+  "steps": [
+    {
+      "action": "CIPP: List Domain Health",
+      "with_items": "{{ CTX.verified_domains }}",
+      "parameters": { "Action": "ListDomainInfo", "Domain": "{{ item() }}" },
+      "on_success": "Collect the input domain under its tenant. DNS health alone does not establish ownership."
+    },
+    {
+      "action": "HTTP request",
+      "method": "GET",
+      "url": "https://domaincanary.com/api/v1/domains",
+      "credential": "domaincanary",
+      "output": "existing = response.domains[*].name"
+    },
+    {
+      "action": "Transform",
+      "exclude_suffix": ".onmicrosoft.com",
+      "max_group_utf16_units": 80,
+      "batch_size": 100,
+      "validate": "Stop before provisioning unless tenant_id is a nonzero hyphenated GUID (8-4-4-4-12 hex digits) and the trimmed display name is nonempty and has no control characters.",
+      "group": "{{ (CTX.tenant | trim).encode('utf-16-le')[:90].decode('utf-16-le', 'ignore').rstrip() }} [{{ CTX.tenant_id | trim | lower | replace('-', '') }}]",
+      "mapping": "Publish the group expression as the group data alias. Lowercase the verified names and strip trailing dots. Skip www aliases that provisioning would map to a parent. Deduplicate and subtract existing names. Publish batches as a list of nonempty lists of up to 100 remaining names for this tenant."
+    },
+    {
+      "action": "HTTP request",
+      "with_items": "{{ CTX.batches }}",
+      "method": "POST",
+      "url": "https://domaincanary.com/api/v1/domains",
+      "credential": "domaincanary",
+      "headers": { "Content-Type": "application/json" },
+      "json": "{{ {'domains': item(), 'group': CTX.group} }}",
+      "binding": "Use the expression for the entire JSON body. Each item() is a native list of domain names.",
+      "output": "Count response.added and report each response.skipped name and reason.",
+      "retry": "On 429, wait Retry-After (seconds or HTTP date), defaulting to 600 seconds. Stop after three retries or a requested wait over 900 seconds."
+    }
+  ],
+  "alerts": {
+    "webhook": {
+      "trigger": "Public HTTPS receiver on port 443",
+      "header": "DomainCanary-Signature",
+      "algorithm": "HMAC-SHA256",
+      "tolerance_seconds": 300,
+      "message": "ASCII timestamp from t, a literal period, then the exact raw HTTP body bytes.",
+      "verify": "Reject missing or malformed t or v1, timestamps outside the tolerance, and signatures that fail a constant-time comparison with the hex v1 digest. Use the signing secret from Notifications. Native Rewst webhook triggers can return HTTP 200 before the workflow runs (and Wait for results redirects, which DomainCanary rejects), so verify the raw-body HMAC at an HTTPS front-end receiver before invoking a privately authenticated Rewst trigger.",
+      "delivery": "After signature verification returns HTTP 200 (or 401/403 on bad signature), apply the first matching route below. For ticket routes, durably enqueue by event id before acknowledging within five seconds and dispatch the ticket once. DomainCanary sends once.",
+      "routes": [
+        {
+          "when": "body.type == 'webhook.test'",
+          "action": "Return HTTP 200 without creating a ticket."
+        },
+        {
+          "when": "body.domain == null",
+          "action": "Send account-wide alerts such as provider.failing to the internal MSP operations queue."
+        },
+        {
+          "when": "otherwise",
+          "action": "Look up the exact body.domain and map its group to the PSA organization. Send unmatched domains to the internal MSP operations queue for review."
+        }
+      ],
+      "ticket_fields": {
+        "external_id": "body.id",
+        "title": "body.subject",
+        "description": "body.summary",
+        "link": "body.url"
+      },
+      "test": "Press Send a test in Notifications and check for type webhook.test."
+    },
+    "ticket_mailbox": {
+      "systems": ["HaloPSA", "ConnectWise PSA", "Autotask"],
+      "mapping": "Set the domain's alerts and digests address to a dedicated inbound ticket address for that client. Complete email confirmation there and route by recipient address."
+    }
+  }
+}
